@@ -60,7 +60,14 @@ module altsyncram #(
 	parameter string outdata_aclr_a                 = "NONE",
 	parameter string outdata_aclr_b                 = "NONE",
 	parameter string indata_aclr_a                  = "NONE",
+	parameter string indata_aclr_b                  = "NONE",
 	parameter string wrcontrol_aclr_a               = "NONE",
+	parameter string wrcontrol_aclr_b               = "NONE",
+	parameter string rdcontrol_aclr_b               = "NONE",
+	parameter string byteena_aclr_a                 = "UNUSED",
+	parameter string byteena_aclr_b                 = "NONE",
+	parameter string clock_enable_core_a            = "USE_INPUT_CLKEN",
+	parameter string clock_enable_core_b            = "USE_INPUT_CLKEN",
 	parameter int    maximum_depth                  = 0
 ) (
 	input  wire                        clock0,
@@ -313,8 +320,11 @@ module altdpram #(
 	input  wire                     outclock,
 	input  wire                     outclocken,
 	input  wire                     aclr,
+	input  wire                     sclr,
 	input  wire                     wren,
 	input  wire                     rden,
+	input  wire                     wraddressstall,
+	input  wire                     rdaddressstall,
 	input  wire [widthad-1:0]       wraddress,
 	input  wire [widthad-1:0]       rdaddress,
 	input  wire [width-1:0]         data,
@@ -392,7 +402,9 @@ module scfifo #(
 	assign almost_full  = (almost_full_value  > 0) ? (cnt >= almost_full_value[lpm_widthu:0])  : full;
 	assign almost_empty = (almost_empty_value > 0) ? (cnt <  almost_empty_value[lpm_widthu:0]) : empty;
 
-	reg [lpm_width-1:0] q_ahead;
+	reg [lpm_width-1:0] q_ahead_ram;
+	reg                 q_bypass_en;
+	reg [lpm_width-1:0] q_bypass_data;
 	wire [lpm_widthu-1:0] rd_ptr_next = do_rd ? (rd_ptr + 1'b1) : rd_ptr;
 
 	// Separate synchronous BRAM write/read (no async reset on mem so Vivado infers BRAM)
@@ -403,8 +415,23 @@ module scfifo #(
 		if (!aclr && !sclr && do_rd) begin
 			q_reg <= mem[rd_ptr];
 		end
-		q_ahead <= mem[rd_ptr_next];
+		q_ahead_ram <= mem[rd_ptr_next];
 	end
+
+	// Write-first bypass for lpm_showahead="ON" when writing into empty FIFO or cnt==1 simultaneous R/W
+	always @(posedge clock or posedge aclr) begin
+		if (aclr) begin
+			q_bypass_en   <= 1'b0;
+			q_bypass_data <= '0;
+		end else if (sclr) begin
+			q_bypass_en   <= 1'b0;
+			q_bypass_data <= '0;
+		end else begin
+			q_bypass_en   <= do_wr && (wr_ptr == rd_ptr_next);
+			q_bypass_data <= data;
+		end
+	end
+	wire [lpm_width-1:0] q_ahead = q_bypass_en ? q_bypass_data : q_ahead_ram;
 
 	always @(posedge clock or posedge aclr) begin
 		if (aclr) begin
@@ -446,6 +473,8 @@ module dcfifo #(
 	parameter string use_eab                = "ON",
 	parameter int    rdsync_delaypipe       = 4,
 	parameter int    wrsync_delaypipe       = 4,
+	parameter string read_aclr_synch        = "OFF",
+	parameter string write_aclr_synch       = "OFF",
 	parameter string intended_device_family = "Cyclone V",
 	parameter string lpm_type               = "dcfifo",
 	parameter string lpm_hint               = "UNUSED"
@@ -841,6 +870,12 @@ module kv260_pll_mmcm #(
 	parameter int  CLK3_DIVIDE     = 20,
 	parameter int  CLK4_DIVIDE     = 20,
 	parameter int  CLK5_DIVIDE     = 20,
+	parameter int  CLK0_POST_DIV   = 1,
+	parameter int  CLK1_POST_DIV   = 1,
+	parameter int  CLK2_POST_DIV   = 1,
+	parameter int  CLK3_POST_DIV   = 1,
+	parameter int  CLK4_POST_DIV   = 1,
+	parameter int  CLK5_POST_DIV   = 1,
 	parameter real CLK0_PHASE      = 0.0,
 	parameter real CLK1_PHASE      = 0.0,
 	parameter real CLK2_PHASE      = 0.0,
@@ -934,12 +969,38 @@ module kv260_pll_mmcm #(
 	);
 
 	BUFG u_fb (.I(fb), .O(fb_buf));
-	BUFG u_c0 (.I(c0), .O(outclk_0));
-	BUFG u_c1 (.I(c1), .O(outclk_1));
-	BUFG u_c2 (.I(c2), .O(outclk_2));
-	BUFG u_c3 (.I(c3), .O(outclk_3));
-	BUFG u_c4 (.I(c4), .O(outclk_4));
-	BUFG u_c5 (.I(c5), .O(outclk_5));
+	generate
+		if (CLK0_POST_DIV > 1) begin : g_c0_div
+			BUFGCE_DIV #(.BUFGCE_DIVIDE(CLK0_POST_DIV)) u_c0_div (.I(c0), .CE(1'b1), .CLR(1'b0), .O(outclk_0));
+		end else begin : g_c0_buf
+			BUFG u_c0 (.I(c0), .O(outclk_0));
+		end
+		if (CLK1_POST_DIV > 1) begin : g_c1_div
+			BUFGCE_DIV #(.BUFGCE_DIVIDE(CLK1_POST_DIV)) u_c1_div (.I(c1), .CE(1'b1), .CLR(1'b0), .O(outclk_1));
+		end else begin : g_c1_buf
+			BUFG u_c1 (.I(c1), .O(outclk_1));
+		end
+		if (CLK2_POST_DIV > 1) begin : g_c2_div
+			BUFGCE_DIV #(.BUFGCE_DIVIDE(CLK2_POST_DIV)) u_c2_div (.I(c2), .CE(1'b1), .CLR(1'b0), .O(outclk_2));
+		end else begin : g_c2_buf
+			BUFG u_c2 (.I(c2), .O(outclk_2));
+		end
+		if (CLK3_POST_DIV > 1) begin : g_c3_div
+			BUFGCE_DIV #(.BUFGCE_DIVIDE(CLK3_POST_DIV)) u_c3_div (.I(c3), .CE(1'b1), .CLR(1'b0), .O(outclk_3));
+		end else begin : g_c3_buf
+			BUFG u_c3 (.I(c3), .O(outclk_3));
+		end
+		if (CLK4_POST_DIV > 1) begin : g_c4_div
+			BUFGCE_DIV #(.BUFGCE_DIVIDE(CLK4_POST_DIV)) u_c4_div (.I(c4), .CE(1'b1), .CLR(1'b0), .O(outclk_4));
+		end else begin : g_c4_buf
+			BUFG u_c4 (.I(c4), .O(outclk_4));
+		end
+		if (CLK5_POST_DIV > 1) begin : g_c5_div
+			BUFGCE_DIV #(.BUFGCE_DIVIDE(CLK5_POST_DIV)) u_c5_div (.I(c5), .CE(1'b1), .CLR(1'b0), .O(outclk_5));
+		end else begin : g_c5_buf
+			BUFG u_c5 (.I(c5), .O(outclk_5));
+		end
+	endgenerate
 `endif
 endmodule
 
@@ -1006,7 +1067,7 @@ module ltc2308_tape #(
 	parameter int ADC_RATE = 120000,
 	parameter int CLK_RATE = 50000000
 ) (
-	input  wire       reset,
+	input  wire       reset = 1'b0,
 	input  wire       clk,
 	inout  wire [3:0] ADC_BUS,
 	output wire       dout,

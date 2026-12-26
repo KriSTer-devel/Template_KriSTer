@@ -28,7 +28,6 @@ module kv260_sys_top #(
 	input  wire        clk_dp,          // DisplayPort / HDMI pixel clock
 	input  wire        rst_dp,
 	input  wire        aud_sample_en,   // 48 kHz audio sample strobe in clk_sys domain
-	output wire        ddram_clk_out,   // Core DDRAM_CLK for SmartConnect async CDC
 
 	// ZynqMP PS AXI4-Lite Slave (14-bit byte address = 16 KB window)
 	input  wire [13:0] s_axi_awaddr,
@@ -140,8 +139,9 @@ module kv260_sys_top #(
 	output wire signed [15:0] aud_out_l,
 	output wire signed [15:0] aud_out_r,
 
-	// Core self-test / diagnostic visibility
-	output wire [31:0] emu_diag
+	// Core self-test / diagnostic visibility & DDRAM clock export for AXI SmartConnect CDC
+	output wire [31:0] emu_diag,
+	output wire        ddram_clk_out
 );
 
 	// =========================================================================
@@ -502,6 +502,7 @@ module kv260_sys_top #(
 	wire [3:0]  hps_img_mounted, hps_img_readonly, hps_sd_ack;
 	wire [63:0] hps_img_size;
 	wire [7:0]  hps_sd_buff_dout;
+	wire [15:0] hps_sd_buff_dout16;
 	wire [64:0] hps_rtc;
 	wire [32:0] hps_timestamp;
 	wire [15:0] hps_jl0, hps_jl1, hps_jl2, hps_jl3;
@@ -515,6 +516,10 @@ module kv260_sys_top #(
 	wire        hps_bk_save_ack;
 	wire [8:0]  hps_sd_buff_addr_out;
 	wire        hps_sd_buff_wr_out;
+	wire        hps_ext_enable;
+	wire        hps_ext_fpga;
+	wire [15:0] hps_ext_din;
+	wire        hps_ext_strobe_tog;
 	/* verilator lint_on UNUSEDSIGNAL */
 
 	kv260_hps_pkg::kv260_core_to_hps_t core_to_hps;
@@ -570,6 +575,7 @@ module kv260_sys_top #(
 		.sd_buff_din       (core_to_hps.sd_buff_din),
 		.sd_buff_wr        (1'b0),
 		.sd_buff_dout      (hps_sd_buff_dout),
+		.sd_buff_dout16    (hps_sd_buff_dout16),
 		.sd_buff_addr_out  (hps_sd_buff_addr_out),
 		.sd_buff_wr_out    (hps_sd_buff_wr_out),
 		.rtc               (hps_rtc),
@@ -603,7 +609,14 @@ module kv260_sys_top #(
 		.info_req          (core_to_hps.info_req),
 		.info_code         (core_to_hps.info_code),
 		.bk_dirty          (1'b0),
-		.bk_save_ack       (hps_bk_save_ack)
+		.bk_save_ack       (hps_bk_save_ack),
+		.ext_enable        (hps_ext_enable),
+		.ext_fpga          (hps_ext_fpga),
+		.ext_din           (hps_ext_din),
+		.ext_strobe_tog    (hps_ext_strobe_tog),
+		.ext_strobe_ack    (core_to_hps.ext_strobe_ack),
+		.ext_dout          (core_to_hps.ext_dout),
+		.ext_dout_en       (core_to_hps.ext_dout_en)
 	);
 
 	// =========================================================================
@@ -783,9 +796,14 @@ module kv260_sys_top #(
 		hps_to_core.sd_ack              = hps_sd_ack;
 		hps_to_core.sd_buff_addr        = hps_sd_buff_addr_out;
 		hps_to_core.sd_buff_dout        = hps_sd_buff_dout;
+		hps_to_core.sd_buff_dout16      = hps_sd_buff_dout16;
 		hps_to_core.sd_buff_wr          = hps_sd_buff_wr_out;
 		hps_to_core.rtc                 = hps_rtc;
 		hps_to_core.timestamp           = hps_timestamp;
+		hps_to_core.ext_enable          = hps_ext_enable;
+		hps_to_core.ext_fpga            = hps_ext_fpga;
+		hps_to_core.ext_din             = hps_ext_din;
+		hps_to_core.ext_strobe_tog      = hps_ext_strobe_tog;
 	end
 
 	kv260_core_emu_adapter u_emu (

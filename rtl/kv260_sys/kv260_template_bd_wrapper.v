@@ -14,15 +14,15 @@ module kv260_template_bd_wrapper #(
 	(* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk_sys_out CLK" *)
 	(* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_sdram, ASSOCIATED_RESET rst_sys_n_out, FREQ_HZ 49152542" *)
 	output wire        clk_sys_out,
-	(* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 ddram_clk_out CLK" *)
-	(* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_ddram" *)
-	output wire        ddram_clk_out,
 	(* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rst_sys_n_out RST" *)
 	(* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
 	output wire        rst_sys_n_out,
 	(* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk_dp_out CLK" *)
 	(* X_INTERFACE_PARAMETER = "FREQ_HZ 148500000" *)
 	output wire        clk_dp_out,
+	(* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 ddram_clk_out CLK" *)
+	(* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_ddram, FREQ_HZ 100000000" *)
+	output wire        ddram_clk_out,
 
 	// AXI4-Lite Slave (16 KB window @ 0x8000_0000)
 	input  wire [13:0] s_axi_awaddr,
@@ -142,10 +142,10 @@ module kv260_template_bd_wrapper #(
 		.pl_clk1                (pl_clk1),
 		.pl_resetn              (pl_resetn),
 		.clk_sys_out            (clk_sys_out),
-		.ddram_clk_out          (ddram_clk_out),
 		.rst_sys_n_out          (rst_sys_n_out),
 		.clk_dp_out             (clk_dp_out),
 		.clk_aud_out            (clk_aud_out),
+		.ddram_clk_out          (ddram_clk_out),
 
 		.s_axi_awaddr           (s_axi_awaddr),
 		.s_axi_awvalid          (s_axi_awvalid),

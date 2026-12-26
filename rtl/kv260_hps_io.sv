@@ -48,6 +48,10 @@
 //   0x090 INFO_BK        (RW) : R: [0]=info_req_lat, [15:8]=info_code_lat, [16]=bk_dirty_lat, [17]=bk_save_ack_lat
 //                               W: [0]=1 clears info_req_lat, [1]=1 pulses bk_save_ack & sets bk_save_ack_lat & clears bk_dirty_lat,
 //                                  [2]=1 clears rx_overrun, [3]=1 clears bk_save_ack_lat
+//   0x094 EXT_CTRL       (RW) : W: [0]=ext_enable, [1]=ext_fpga
+//                               R: [0]=ext_enable, [1]=ext_fpga, [2]=ext_busy (4-phase CDC), [3]=ext_dout_en
+//   0x098 EXT_DATA       (RW) : W: [15:0]=ext_din & toggles ext_strobe_tog (4-phase CDC)
+//                               R: [15:0]=ext_dout (latched from core EXT_BUS[15:0])
 //   0x200..0x3FF SD_BUFF (RW) : 512-byte sector buffer (128 x 32-bit words, LUTRAM, byte-strobe aware)
 
 module kv260_hps_io #(
@@ -114,6 +118,7 @@ module kv260_hps_io #(
 	input  wire [7:0]  sd_buff_din,
 	input  wire        sd_buff_wr,
 	output wire [7:0]  sd_buff_dout,
+	output wire [15:0] sd_buff_dout16,
 	// Canonical MiSTer hps_io master-driven sector stream outputs (optional)
 	output reg  [8:0]  sd_buff_addr_out,
 	output reg         sd_buff_wr_out,
@@ -156,7 +161,16 @@ module kv260_hps_io #(
 	input  wire        info_req,
 	input  wire [7:0]  info_code,
 	input  wire        bk_dirty,
-	output reg         bk_save_ack
+	output reg         bk_save_ack,
+
+	// MiSTer 36-bit EXT_BUS 4-phase CDC bridge (CD-ROM / hps_ext commands)
+	output reg         ext_enable,
+	output reg         ext_fpga,
+	output reg  [15:0] ext_din,
+	output reg         ext_strobe_tog,
+	input  wire        ext_strobe_ack = 1'b0,
+	input  wire [15:0] ext_dout       = 16'd0,
+	input  wire        ext_dout_en    = 1'b0
 );
 
 	function automatic [31:0] apply_wstrb(input [31:0] cur_v, input [31:0] new_v, input [3:0] strb);
@@ -180,11 +194,14 @@ module kv260_hps_io #(
 	wire [31:0] wr_data = w_hold  ? wdata_r  : s_axi_wdata;
 	wire [3:0]  wr_strb = w_hold  ? wstrb_r  : s_axi_wstrb;
 
-	// 2-FF CDC sync back from core clk_sys for ioctl_wr_ack and ioctl_wait
+	// 2-FF CDC sync back from core clk_sys for ioctl_wr_ack, ioctl_wait, and ext_strobe_ack
 	(* ASYNC_REG = "TRUE" *) reg ioctl_ack_s0, ioctl_ack_s1;
 	(* ASYNC_REG = "TRUE" *) reg ioctl_wait_s0, ioctl_wait_s1;
+	(* ASYNC_REG = "TRUE" *) reg ext_ack_s0, ext_ack_s1;
 	reg        ioctl_wide;
 	reg [26:0] ioctl_addr_next;
+	reg [3:0]  img_mount_cnt;
+	reg [3:0]  img_mount_val;
 
 	always @(posedge clk) begin
 		if (rst) begin
@@ -192,14 +209,19 @@ module kv260_hps_io #(
 			ioctl_ack_s1  <= 1'b0;
 			ioctl_wait_s0 <= 1'b0;
 			ioctl_wait_s1 <= 1'b0;
+			ext_ack_s0    <= 1'b0;
+			ext_ack_s1    <= 1'b0;
 		end else begin
 			ioctl_ack_s0  <= ioctl_wr_ack;
 			ioctl_ack_s1  <= ioctl_ack_s0;
 			ioctl_wait_s0 <= ioctl_wait;
 			ioctl_wait_s1 <= ioctl_wait_s0;
+			ext_ack_s0    <= ext_strobe_ack;
+			ext_ack_s1    <= ext_ack_s0;
 		end
 	end
 	wire ioctl_busy = (ioctl_wr_tog != ioctl_ack_s1);
+	wire ext_busy   = (ext_strobe_tog != ext_ack_s1);
 
 	// Stall IOCTL_DATA (0x028 -> word 10'h00A) write while core asserts ioctl_wait
 	wire wr_stall = (wr_word == 10'h00A) && ioctl_wait_s1;
@@ -222,6 +244,7 @@ module kv260_hps_io #(
 	(* ram_style = "distributed" *) reg [7:0] sd_buff_b3 [0:127];
 
 	reg        sd_stream_active;
+	reg  [2:0] sd_stream_div;
 	wire [8:0] eff_core_addr = sd_stream_active ? sd_buff_addr_out : sd_buff_addr;
 	wire [6:0] core_word_idx = eff_core_addr[8:2];
 	wire [1:0] core_byte_sel = eff_core_addr[1:0];
@@ -230,6 +253,8 @@ module kv260_hps_io #(
 	                      (core_byte_sel == 2'd1) ? sd_buff_b1[core_word_idx] :
 	                      (core_byte_sel == 2'd2) ? sd_buff_b2[core_word_idx] :
 	                                                sd_buff_b3[core_word_idx];
+	assign sd_buff_dout16 = core_byte_sel[1] ? {sd_buff_b3[core_word_idx], sd_buff_b2[core_word_idx]}
+	                                         : {sd_buff_b1[core_word_idx], sd_buff_b0[core_word_idx]};
 
 	wire axi_wr_sdbuff = wr_fire && (wr_word[9:7] == 3'b001); // 0x200..0x3FF
 	wire axi_rd_sdbuff = rd_fire && (rd_word[9:7] == 3'b001);
@@ -323,10 +348,13 @@ module kv260_hps_io #(
 			ioctl_wr_tog        <= 1'b0;
 
 			img_mounted         <= 4'd0;
+			img_mount_cnt       <= 4'd0;
+			img_mount_val       <= 4'd0;
 			img_readonly        <= 4'd0;
 			img_size            <= 64'd0;
 			sd_ack              <= 4'd0;
 			sd_stream_active    <= 1'b0;
+			sd_stream_div       <= 3'd0;
 			sd_buff_addr_out    <= 9'd0;
 			sd_buff_wr_out      <= 1'b0;
 
@@ -366,20 +394,30 @@ module kv260_hps_io #(
 			bk_dirty_lat        <= 1'b0;
 			bk_save_ack         <= 1'b0;
 			bk_save_ack_lat     <= 1'b0;
+			ext_enable          <= 1'b0;
+			ext_fpga            <= 1'b0;
+			ext_din             <= 16'd0;
+			ext_strobe_tog      <= 1'b0;
 		end else begin
 			s_axi_awready    <= 1'b0;
 			s_axi_wready     <= 1'b0;
 			ps2_mouse_strobe <= 1'b0;
 			ioctl_wr         <= 1'b0;
-			img_mounted      <= 4'd0;
+			if (img_mount_cnt != 4'd0) begin
+				img_mount_cnt <= img_mount_cnt - 4'd1;
+				img_mounted   <= img_mount_val;
+			end else begin
+				img_mounted   <= 4'd0;
+			end
 			bk_save_ack      <= 1'b0;
 
 			// ioctl_addr stays latched static during 4-phase CDC; ioctl_addr_next advances on IOCTL_DATA write
 
-			// Canonical MiSTer 512-byte sector stream engine
+			// Canonical MiSTer 512-byte sector stream engine (paced 8 AXI cycles/byte for clean CDC to >=15MHz cores)
 			if (sd_stream_active) begin
-				sd_buff_wr_out <= 1'b1;
-				if (sd_buff_wr_out) begin
+				sd_stream_div <= sd_stream_div + 3'd1;
+				sd_buff_wr_out <= sd_stream_div[2]; // low 4 cycles (addr settles), high 4 cycles (clean edge)
+				if (sd_stream_div == 3'd7) begin
 					if (sd_buff_addr_out == 9'd511) begin
 						sd_stream_active <= 1'b0;
 						sd_buff_wr_out   <= 1'b0;
@@ -389,6 +427,7 @@ module kv260_hps_io #(
 				end
 			end else begin
 				sd_buff_wr_out <= 1'b0;
+				sd_stream_div  <= 3'd0;
 			end
 
 			// UART TX FIFO (Core -> PS)
@@ -460,7 +499,6 @@ module kv260_hps_io #(
 							if (wr_strb[0]) begin
 								ioctl_download <= wr_data[0];
 								ioctl_wide     <= wr_data[1];
-								if (!wr_data[0]) ioctl_addr <= ioctl_addr_next;
 							end
 							if (wr_strb[1]) ioctl_index    <= wr_data[15:8];
 						end
@@ -489,6 +527,7 @@ module kv260_hps_io #(
 								sd_ack <= wr_data[3:0];
 								if (wr_data[4]) begin
 									sd_stream_active <= 1'b1;
+									sd_stream_div    <= 3'd0;
 									sd_buff_addr_out <= 9'd0;
 									sd_buff_wr_out   <= 1'b0;
 								end
@@ -498,8 +537,10 @@ module kv260_hps_io #(
 						10'h013: img_size[63:32] <= apply_wstrb(img_size[63:32], wr_data, wr_strb);
 						10'h014: begin // 0x050 IMG_MOUNT
 							if (wr_strb[0]) begin
-								img_mounted  <= wr_data[3:0];
-								img_readonly <= wr_data[7:4];
+								img_mounted   <= wr_data[3:0];
+								img_mount_val <= wr_data[3:0];
+								img_mount_cnt <= 4'd15; // 16-cycle stretch for safe CDC to slower core clk_sys
+								img_readonly  <= wr_data[7:4];
 							end
 						end
 						10'h015: rtc[31:0] <= apply_wstrb(rtc[31:0], wr_data, wr_strb);
@@ -571,6 +612,17 @@ module kv260_hps_io #(
 								if (wr_data[3]) bk_save_ack_lat <= 1'b0;
 							end
 						end
+						10'h025: begin // 0x094 EXT_CTRL
+							if (wr_strb[0]) begin
+								ext_enable <= wr_data[0];
+								ext_fpga   <= wr_data[1];
+							end
+						end
+						10'h026: begin // 0x098 EXT_DATA
+							if (wr_strb[0]) ext_din[7:0]  <= wr_data[7:0];
+							if (wr_strb[1]) ext_din[15:8] <= wr_data[15:8];
+							ext_strobe_tog <= ~ext_strobe_tog;
+						end
 						default: ;
 					endcase
 				end
@@ -640,6 +692,8 @@ module kv260_hps_io #(
 						                         1'b0, rx_count, 1'b0, tx_count};
 						10'h024: s_axi_rdata <= {14'd0, bk_save_ack_lat, bk_dirty_lat,
 						                         info_code_lat, 7'd0, info_req_lat};
+						10'h025: s_axi_rdata <= {28'd0, ext_dout_en, ext_busy, ext_fpga, ext_enable};
+						10'h026: s_axi_rdata <= {16'd0, ext_dout};
 						default: s_axi_rdata <= 32'd0;
 					endcase
 				end

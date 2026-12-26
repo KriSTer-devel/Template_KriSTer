@@ -17,10 +17,10 @@ module kv260_template_bd_top #(
 	input  wire        pl_resetn,
 
 	output wire        clk_sys_out,
-	output wire        ddram_clk_out,
 	output wire        rst_sys_n_out,
 	output wire        clk_dp_out,
 	output wire        clk_aud_out,
+	output wire        ddram_clk_out,
 
 	// ZynqMP PS AXI4-Lite Slave (14-bit byte address = 16 KB window @ 0x8000_0000)
 	input  wire [13:0] s_axi_awaddr,
@@ -242,7 +242,6 @@ module kv260_template_bd_top #(
 		.clk_dp              (clk_dp),
 		.rst_dp              (rst_dp),
 		.aud_sample_en       (aud_sample_en),
-		.ddram_clk_out       (ddram_clk_out),
 
 		.s_axi_awaddr        (s_axi_awaddr),
 		.s_axi_awvalid       (s_axi_awvalid),
@@ -347,7 +346,8 @@ module kv260_template_bd_top #(
 		.aud_out_valid       (aud_out_valid),
 		.aud_out_l           (aud_out_l),
 		.aud_out_r           (aud_out_r),
-		.emu_diag            (emu_diag)
+		.emu_diag            (emu_diag),
+		.ddram_clk_out       (ddram_clk_out)
 	);
 
 	// Output register stage for DP Live Video (ZynqMP DPSUB 36-bit RGB packing)

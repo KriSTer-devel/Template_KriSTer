@@ -39,9 +39,14 @@ package kv260_hps_pkg;
 		logic [3:0]  sd_ack;
 		logic [8:0]  sd_buff_addr;
 		logic [7:0]  sd_buff_dout;
+		logic [15:0] sd_buff_dout16;
 		logic        sd_buff_wr;
 		logic [64:0] rtc;
 		logic [32:0] timestamp;
+		logic        ext_enable;
+		logic        ext_fpga;
+		logic [15:0] ext_din;
+		logic        ext_strobe_tog;
 	} kv260_hps_to_core_t;
 
 	typedef struct packed {
@@ -54,6 +59,9 @@ package kv260_hps_pkg;
 		logic [7:0]  sd_buff_din;
 		logic        info_req;
 		logic [7:0]  info_code;
+		logic        ext_strobe_ack;
+		logic [15:0] ext_dout;
+		logic        ext_dout_en;
 	} kv260_core_to_hps_t;
 endpackage
 
@@ -189,7 +197,8 @@ module hps_io #(
 
 	// Optional MiSTer ports
 	output wire [15:0] uart_mode,
-	output wire [35:0] EXT_BUS
+	output wire [31:0] uart_speed,
+	inout  wire [35:0] EXT_BUS
 );
 	// 2-FF CDC from clk_sys (AXI) to core clk_sys when different
 	(* ASYNC_REG = "TRUE" *) reg [63:0] status_s0, status_s1;
@@ -209,20 +218,80 @@ module hps_io #(
 	end
 
 	// 4-phase toggle/ack CDC for ioctl_wr (safe across ANY core clk_sys vs 50 MHz AXI clk).
-	// ioctl_addr / ioctl_dout / ioctl_index stay 100% static while (ioctl_wr_tog != ioctl_wr_ack).
-	(* ASYNC_REG = "TRUE" *) reg tog_s0, tog_s1;
-	reg tog_s2;
-	reg ioctl_wr_r;
+	// 3-state FSM ensures tog_s2 (ioctl_wr_ack) ONLY toggles AFTER core ioctl_wait has
+	// asserted and deasserted for this write — eliminating any CDC race window where
+	// ioctl_busy clears before ioctl_wait propagates back to kv260_hps_io!
+	(* ASYNC_REG = "TRUE" *) reg tog_s0 = 1'b0, tog_s1 = 1'b0;
+	reg        tog_s2 = 1'b0;
+	reg        ioctl_wr_r = 1'b0;
+	reg [1:0]  ioctl_st = 2'd0;
 	always @(posedge clk_sys) begin
 		tog_s0     <= kv260_hps_in.ioctl_wr_tog;
 		tog_s1     <= tog_s0;
 		ioctl_wr_r <= 1'b0;
-		if ((tog_s1 != tog_s2) && !ioctl_wait) begin
-			ioctl_wr_r <= 1'b1;
-			tog_s2     <= tog_s1;
-		end
+		case (ioctl_st)
+			2'd0: begin // IDLE: wait for new toggle and core ready
+				if ((tog_s1 != tog_s2) && !ioctl_wait) begin
+					ioctl_wr_r <= 1'b1;
+					ioctl_st   <= 2'd1;
+				end
+			end
+			2'd1: begin // PULSE: core samples ioctl_wr==1 on this edge and asserts ioctl_wait if needed
+				ioctl_st <= 2'd2;
+			end
+			2'd2: begin // WAIT: hold ioctl_wr_ack (ioctl_busy=1) until core clears ioctl_wait
+				if (!ioctl_wait) begin
+					tog_s2   <= tog_s1;
+					ioctl_st <= 2'd0;
+				end
+			end
+			default: ioctl_st <= 2'd0;
+		endcase
 	end
 	wire ioctl_wr_pulse = ioctl_wr_r;
+
+	// 2-FF CDC + rising-edge detect for img_mounted[3:0] (stretched 16 AXI cycles in kv260_hps_io)
+	(* ASYNC_REG = "TRUE" *) reg [3:0] img_m_s0, img_m_s1;
+	reg [3:0] img_m_s2;
+	always @(posedge clk_sys) begin
+		img_m_s0 <= kv260_hps_in.img_mounted;
+		img_m_s1 <= img_m_s0;
+		img_m_s2 <= img_m_s1;
+	end
+	wire [3:0] img_mounted_pulse = img_m_s1 & ~img_m_s2;
+
+	// 4-phase toggle/ack CDC for MiSTer 36-bit EXT_BUS (CD-ROM / hps_ext):
+	// Cycle 0: pulse EXT_BUS[33] (io_strobe) for 1 clk_sys cycle.
+	// Cycle 1: hps_ext samples io_strobe and registers io_dout/dout_en; arm capture.
+	// Cycle 2: capture EXT_BUS[15:0] & EXT_BUS[32], then toggle ext_strobe_ack.
+	(* ASYNC_REG = "TRUE" *) reg ext_en_s0 = 1'b0, ext_en_s1 = 1'b0;
+	(* ASYNC_REG = "TRUE" *) reg ext_fpga_s0 = 1'b0, ext_fpga_s1 = 1'b0;
+	(* ASYNC_REG = "TRUE" *) reg ext_tog_s0 = 1'b0, ext_tog_s1 = 1'b0;
+	reg        ext_tog_s2 = 1'b0;
+	reg        ext_strobe_r = 1'b0;
+	reg        ext_cap_r = 1'b0;
+	reg        ext_busy_c = 1'b0;
+	reg [15:0] ext_dout_lat = 16'd0;
+	reg        ext_dout_en_lat = 1'b0;
+	always @(posedge clk_sys) begin
+		ext_en_s0    <= kv260_hps_in.ext_enable;
+		ext_en_s1    <= ext_en_s0;
+		ext_fpga_s0  <= kv260_hps_in.ext_fpga;
+		ext_fpga_s1  <= ext_fpga_s0;
+		ext_tog_s0   <= kv260_hps_in.ext_strobe_tog;
+		ext_tog_s1   <= ext_tog_s0;
+		ext_strobe_r <= 1'b0;
+		ext_cap_r    <= ext_strobe_r;
+		if (ext_cap_r) begin
+			ext_dout_lat    <= EXT_BUS[15:0];
+			ext_dout_en_lat <= EXT_BUS[32];
+			ext_tog_s2      <= ext_tog_s1;
+			ext_busy_c      <= 1'b0;
+		end else if (!ext_busy_c && (ext_tog_s1 != ext_tog_s2)) begin
+			ext_strobe_r <= 1'b1;
+			ext_busy_c   <= 1'b1;
+		end
+	end
 
 	// Report SDRAM present to MiSTer cores (bit 15 = valid/present, [1:0] = 2 -> 64 MB class)
 	assign sdram_sz = 16'h8002;
@@ -285,42 +354,55 @@ module hps_io #(
 	assign ioctl_rd           = 1'b0;
 	assign ioctl_file_ext     = 32'd0;
 
-	genvar gv_vd;
 	generate
-		for (gv_vd = 0; gv_vd < VDNUM; gv_vd = gv_vd + 1) begin : g_vd_in
-			if (gv_vd < 4) begin : g_vd_in_lo
-				assign img_mounted[gv_vd] = kv260_hps_in.img_mounted[gv_vd];
-				assign sd_ack[gv_vd]      = kv260_hps_in.sd_ack[gv_vd];
-			end else begin : g_vd_in_hi
-				assign img_mounted[gv_vd] = 1'b0;
-				assign sd_ack[gv_vd]      = 1'b0;
-			end
+		if (VDNUM <= 4) begin : g_vd_le4
+			assign img_mounted = img_mounted_pulse[VDNUM-1:0];
+			assign sd_ack      = kv260_hps_in.sd_ack[VDNUM-1:0];
+		end else begin : g_vd_gt4
+			assign img_mounted = {{(VDNUM-4){1'b0}}, img_mounted_pulse};
+			assign sd_ack      = {{(VDNUM-4){1'b0}}, kv260_hps_in.sd_ack};
 		end
 	endgenerate
 	assign img_readonly       = kv260_hps_in.img_readonly[0];
 	assign img_size           = kv260_hps_in.img_size;
-	assign sd_buff_addr       = kv260_hps_in.sd_buff_addr;
-	assign sd_buff_dout       = WIDE ? {8'd0, kv260_hps_in.sd_buff_dout} : kv260_hps_in.sd_buff_dout;
-	assign sd_buff_wr         = kv260_hps_in.sd_buff_wr;
+	// 2-FF CDC + rising-edge detect for paced sd_buff_wr (safe across 15..200 MHz core clk_sys, 8b & 16b WIDE!)
+	(* ASYNC_REG = "TRUE" *) reg sd_wr_s0 = 1'b0, sd_wr_s1 = 1'b0;
+	reg sd_wr_s2 = 1'b0;
+	always @(posedge clk_sys) begin
+		sd_wr_s0 <= kv260_hps_in.sd_buff_wr;
+		sd_wr_s1 <= sd_wr_s0;
+		sd_wr_s2 <= sd_wr_s1;
+	end
+	wire sd_wr_pulse = sd_wr_s1 & ~sd_wr_s2;
+	assign sd_buff_addr       = WIDE ? {1'b0, kv260_hps_in.sd_buff_addr[8:1]} : kv260_hps_in.sd_buff_addr;
+	assign sd_buff_dout       = WIDE ? kv260_hps_in.sd_buff_dout16 : kv260_hps_in.sd_buff_dout;
+	assign sd_buff_wr         = WIDE ? (sd_wr_pulse & ~kv260_hps_in.sd_buff_addr[0]) : sd_wr_pulse;
 
 	assign RTC                = kv260_hps_in.rtc;
 	assign TIMESTAMP          = kv260_hps_in.timestamp;
 	assign uart_mode          = 16'd0;
-	assign EXT_BUS            = 36'd0;
+	assign uart_speed         = 32'd0;
+	assign EXT_BUS[31:16]     = kv260_hps_in.ext_din;
+	assign EXT_BUS[33]        = ext_strobe_r;
+	assign EXT_BUS[34]        = ext_en_s1;
+	assign EXT_BUS[35]        = ext_fpga_s1;
 
 	always_comb begin
-		kv260_hps_out             = '0;
-		kv260_hps_out.ioctl_wait  = ioctl_wait;
-		kv260_hps_out.ioctl_wr_ack = tog_s2;
-		kv260_hps_out.sd_lba_0    = sd_lba[0];
-		kv260_hps_out.sd_lba_1    = (VDNUM > 1) ? sd_lba[1] : 32'd0;
-		for (int i = 0; i < 4; i++) begin
-			kv260_hps_out.sd_rd[i] = (i < VDNUM) ? sd_rd[i] : 1'b0;
-			kv260_hps_out.sd_wr[i] = (i < VDNUM) ? sd_wr[i] : 1'b0;
+		kv260_hps_out                = '0;
+		kv260_hps_out.ioctl_wait     = ioctl_wait;
+		kv260_hps_out.ioctl_wr_ack   = tog_s2;
+		kv260_hps_out.sd_lba_0       = sd_lba[0];
+		kv260_hps_out.sd_lba_1       = (VDNUM > 1) ? sd_lba[1] : 32'd0;
+		for (int vdi = 0; vdi < ((VDNUM < 4) ? VDNUM : 4); vdi = vdi + 1) begin
+			kv260_hps_out.sd_rd[vdi] = sd_rd[vdi];
+			kv260_hps_out.sd_wr[vdi] = sd_wr[vdi];
 		end
-		kv260_hps_out.sd_buff_din = sd_buff_din[0][7:0];
-		kv260_hps_out.info_req    = info_req;
-		kv260_hps_out.info_code   = info;
+		kv260_hps_out.sd_buff_din    = sd_buff_din[0][7:0];
+		kv260_hps_out.info_req       = info_req;
+		kv260_hps_out.info_code      = info;
+		kv260_hps_out.ext_strobe_ack = ext_tog_s2;
+		kv260_hps_out.ext_dout       = ext_dout_lat;
+		kv260_hps_out.ext_dout_en    = ext_dout_en_lat;
 	end
 endmodule
 
@@ -332,7 +414,7 @@ endmodule
 module kv260_sdram_phy_bridge #(
 	// 16-bit word address bits: 19 -> 512K x 16-bit = 1 MB = 32 URAM288 (packed 4x16b = 64b wide!)
 	parameter int MEM_AW  = 19,
-	// 0 = col-low (SMS/TG16: ROW=a[21:9], COL={a[22],a[8:1]})
+	// 0 = col-low (SMS/TG16/AtariST/Amiga/MSX: ROW=a[21:9], COL={a[22],a[8:1]})
 	// 1 = row-low (NES/Gameboy/Genesis/SNES: ROW=a[13:1], COL=a[22:14])
 	parameter int ROW_LOW = 0
 ) (
@@ -483,12 +565,22 @@ module kv260_sdram_phy_bridge #(
 
 			if (cmd_rd) begin
 				rd_burst_rem  <= (burst_len > 4'd1) ? (burst_len - 4'd1) : 4'd0;
-				rd_burst_addr <= cur_word_addr + {{(MEM_AW-1){1'b0}}, 1'b1};
+				case (burst_len)
+					4'd2:    rd_burst_addr <= {cur_word_addr[MEM_AW-1:1], cur_word_addr[0]   + 1'd1};
+					4'd4:    rd_burst_addr <= {cur_word_addr[MEM_AW-1:2], cur_word_addr[1:0] + 2'd1};
+					4'd8:    rd_burst_addr <= {cur_word_addr[MEM_AW-1:3], cur_word_addr[2:0] + 3'd1};
+					default: rd_burst_addr <= cur_word_addr + {{(MEM_AW-1){1'b0}}, 1'b1};
+				endcase
 			end else if (cmd_wr) begin
 				rd_burst_rem  <= 4'd0;
 			end else if (rd_burst_rem != 4'd0) begin
 				rd_burst_rem  <= rd_burst_rem - 4'd1;
-				rd_burst_addr <= rd_burst_addr + {{(MEM_AW-1){1'b0}}, 1'b1};
+				case (burst_len)
+					4'd2:    rd_burst_addr <= {rd_burst_addr[MEM_AW-1:1], rd_burst_addr[0]   + 1'd1};
+					4'd4:    rd_burst_addr <= {rd_burst_addr[MEM_AW-1:2], rd_burst_addr[1:0] + 2'd1};
+					4'd8:    rd_burst_addr <= {rd_burst_addr[MEM_AW-1:3], rd_burst_addr[2:0] + 3'd1};
+					default: rd_burst_addr <= rd_burst_addr + {{(MEM_AW-1){1'b0}}, 1'b1};
+				endcase
 			end
 
 			// Stage 1: URAM output ready 1 cycle after do_rd
@@ -578,9 +670,9 @@ module video_mixer #(
 	input  wire        ce_pix,
 	input  wire        scandoubler,
 	input  wire        hq2x,
-	input  wire [21:0] gamma_bus,
-	input  wire        freeze_sync,
+	input  wire [21:0] gamma_bus = 22'd0,
 	input  wire        HDMI_FREEZE = 1'b0,
+	output wire        freeze_sync,
 	input  wire [HALF_DEPTH ? 3 : 7:0] R,
 	input  wire [HALF_DEPTH ? 3 : 7:0] G,
 	input  wire [HALF_DEPTH ? 3 : 7:0] B,
@@ -595,7 +687,8 @@ module video_mixer #(
 	output reg         VGA_HS,
 	output reg         VGA_DE
 );
-	assign CE_PIXEL = ce_pix;
+	assign CE_PIXEL    = ce_pix;
+	assign freeze_sync = 1'b0;
 	wire [7:0] r8 = HALF_DEPTH ? {R[3:0], R[3:0]} : R[7:0];
 	wire [7:0] g8 = HALF_DEPTH ? {G[3:0], G[3:0]} : G[7:0];
 	wire [7:0] b8 = HALF_DEPTH ? {B[3:0], B[3:0]} : B[7:0];
@@ -816,25 +909,110 @@ module video_cleaner (
 	input  wire [7:0] B,
 	input  wire       HSync,
 	input  wire       VSync,
-	input  wire       HBlank,
-	input  wire       VBlank,
-	output wire       VGA_R,
-	output wire       VGA_G,
-	output wire       VGA_B,
+	input  wire       HBlank = 1'b1,
+	input  wire       VBlank = 1'b1,
+	input  wire       DE_in = 1'b0,
+	input  wire       interlace = 1'b0,
+	input  wire       f1 = 1'b0,
+	output wire [7:0] VGA_R,
+	output wire [7:0] VGA_G,
+	output wire [7:0] VGA_B,
 	output wire       VGA_VS,
 	output wire       VGA_HS,
 	output wire       VGA_DE,
 	output wire       HBlank_out,
-	output wire       VBlank_out
+	output wire       VBlank_out,
+	output wire       DE_out
 );
-	assign VGA_R      = R[0];
-	assign VGA_G      = G[0];
-	assign VGA_B      = B[0];
+	assign VGA_R      = R;
+	assign VGA_G      = G;
+	assign VGA_B      = B;
 	assign VGA_HS     = HSync;
 	assign VGA_VS     = VSync;
-	assign VGA_DE     = ~(HBlank | VBlank);
+	assign VGA_DE     = DE_in | ~(HBlank | VBlank);
 	assign HBlank_out = HBlank;
 	assign VBlank_out = VBlank;
+	assign DE_out     = DE_in | ~(HBlank | VBlank);
+endmodule
+
+module gamma_fast (
+	input  wire        clk_vid,
+	input  wire        ce_pix,
+	inout  wire [21:0] gamma_bus,
+	input  wire        HSync,
+	input  wire        VSync,
+	input  wire        HBlank = 1'b0,
+	input  wire        VBlank = 1'b0,
+	input  wire        DE = 1'b0,
+	input  wire [23:0] RGB_in,
+	output wire        HSync_out,
+	output wire        VSync_out,
+	output wire        HBlank_out,
+	output wire        VBlank_out,
+	output wire        DE_out,
+	output wire [23:0] RGB_out
+);
+	assign HSync_out  = HSync;
+	assign VSync_out  = VSync;
+	assign HBlank_out = HBlank;
+	assign VBlank_out = VBlank;
+	assign DE_out     = DE;
+	assign RGB_out    = RGB_in;
+endmodule
+
+module video_scale_int (
+	input  wire        CLK_VIDEO,
+	input  wire [11:0] HDMI_WIDTH,
+	input  wire [11:0] HDMI_HEIGHT,
+	input  wire [2:0]  SCALE,
+	input  wire [11:0] hsize,
+	input  wire [11:0] vsize,
+	input  wire [11:0] arx_i,
+	input  wire [11:0] ary_i,
+	output wire [12:0] arx_o,
+	output wire [12:0] ary_o
+);
+	assign arx_o = {1'b0, arx_i};
+	assign ary_o = {1'b0, ary_i};
+endmodule
+
+module mt32pi (
+	input  wire        CLK_AUDIO,
+	input  wire        CLK_VIDEO,
+	input  wire        CE_PIXEL,
+	input  wire        VGA_VS,
+	input  wire        VGA_DE,
+	input  wire [6:0]  USER_IN,
+	output wire [6:0]  USER_OUT,
+	input  wire        reset,
+	input  wire        midi_tx,
+	output wire        midi_rx,
+	output wire [15:0] mt32_i2s_r,
+	output wire [15:0] mt32_i2s_l,
+	output wire        mt32_available,
+	input  wire        mt32_mode_req,
+	input  wire [1:0]  mt32_rom_req,
+	input  wire [7:0]  mt32_sf_req,
+	output wire [7:0]  mt32_mode,
+	output wire [7:0]  mt32_rom,
+	output wire [7:0]  mt32_sf,
+	output wire        mt32_newmode,
+	output wire        mt32_lcd_en,
+	output wire        mt32_lcd_pix,
+	output wire        mt32_lcd_update
+);
+	assign USER_OUT        = 7'h7F;
+	assign midi_rx         = USER_IN[0];
+	assign mt32_i2s_r      = 16'd0;
+	assign mt32_i2s_l      = 16'd0;
+	assign mt32_available  = 1'b0;
+	assign mt32_mode       = 8'd0;
+	assign mt32_rom        = 8'd0;
+	assign mt32_sf         = 8'd0;
+	assign mt32_newmode    = 1'b0;
+	assign mt32_lcd_en     = 1'b0;
+	assign mt32_lcd_pix    = 1'b0;
+	assign mt32_lcd_update = 1'b0;
 endmodule
 
 module gamma_corr (

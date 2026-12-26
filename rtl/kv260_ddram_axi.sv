@@ -11,7 +11,7 @@
 
 module kv260_ddram_axi #(
 	parameter [31:0] BASE_ADDR     = 32'h4000_0000,
-	parameter [31:0] APERTURE_MASK = 32'h0FFF_FFFF, // 256 MB reserved PL DDR4 aperture
+	parameter [31:0] APERTURE_MASK = 32'h03FF_FFFF, // 64 MB reserved PL DDR4 aperture (0x40000000..0x43FFFFFF)
 	parameter [3:0]  AXI_ID        = 4'h0
 ) (
 	input  wire        DDRAM_CLK,
