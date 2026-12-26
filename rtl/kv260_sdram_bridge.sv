@@ -14,6 +14,8 @@
 module kv260_sdram_bridge #(
 	parameter [31:0] BASE_ADDR     = 32'h4200_0000,
 	parameter [31:0] APERTURE_MASK = 32'h01FF_FFFF,
+	parameter [31:0] PL_WIN_BASE   = 32'h4000_0000,
+	parameter [31:0] PL_WIN_MASK   = 32'h1FFF_FFFF, // Hard 512 MB no-map PL DDR4 clamp
 	parameter        CACHE_LINES = 1024,
 	parameter        INDEX_BITS  = 10,
 	parameter [3:0]  AXI_ID         = 4'h1,
@@ -43,7 +45,7 @@ module kv260_sdram_bridge #(
 
 	// 64-bit AXI4 Master interface to KV260 DDR4
 	output wire [3:0]  m_axi_awid,
-	output reg  [31:0] m_axi_awaddr,
+	output wire [31:0] m_axi_awaddr,
 	output wire [7:0]  m_axi_awlen,
 	output wire [2:0]  m_axi_awsize,
 	output wire [1:0]  m_axi_awburst,
@@ -66,7 +68,7 @@ module kv260_sdram_bridge #(
 	output reg         m_axi_bready,
 
 	output wire [3:0]  m_axi_arid,
-	output reg  [31:0] m_axi_araddr,
+	output wire [31:0] m_axi_araddr,
 	output wire [7:0]  m_axi_arlen,
 	output wire [2:0]  m_axi_arsize,
 	output wire [1:0]  m_axi_arburst,
@@ -104,6 +106,14 @@ module kv260_sdram_bridge #(
 	localparam [3:0] S_FLUSH_CHK = 4'd11;
 
 	// Fixed 8-beat (64-byte cache line) INCR AXI4 burst constants
+	reg [31:0] awaddr_r;
+	reg [31:0] araddr_r;
+
+	// Hardware PS/PL isolation clamp: forces every AXI4 address strictly inside
+	// [PL_WIN_BASE, PL_WIN_BASE + PL_WIN_MASK] (0x4000_0000..0x5FFF_FFFF).
+	assign m_axi_awaddr  = PL_WIN_BASE | (awaddr_r & PL_WIN_MASK);
+	assign m_axi_araddr  = PL_WIN_BASE | (araddr_r & PL_WIN_MASK);
+
 	assign m_axi_awid    = AXI_ID;
 	assign m_axi_awlen   = 8'd7;
 	assign m_axi_awsize  = 3'b011; // 8 bytes
@@ -329,13 +339,13 @@ module kv260_sdram_bridge #(
 			refill_ok     <= 1'b1;
 			dout          <= 16'd0;
 			ack           <= 1'b0;
-			m_axi_awaddr  <= 32'd0;
+			awaddr_r      <= 32'd0;
 			m_axi_awvalid <= 1'b0;
 			m_axi_wdata   <= 64'd0;
 			m_axi_wlast   <= 1'b0;
 			m_axi_wvalid  <= 1'b0;
 			m_axi_bready  <= 1'b0;
-			m_axi_araddr  <= 32'd0;
+			araddr_r      <= 32'd0;
 			m_axi_arvalid <= 1'b0;
 			m_axi_rready  <= 1'b0;
 		end else begin
@@ -383,7 +393,7 @@ module kv260_sdram_bridge #(
 							evict_tag <= m_tag;
 							state     <= S_WB_PREP;
 						end else begin
-							m_axi_araddr  <= BASE_ADDR + ({6'd0, req_tag, req_idx, 6'd0} & APERTURE_MASK);
+							araddr_r      <= BASE_ADDR + ({6'd0, req_tag, req_idx, 6'd0} & APERTURE_MASK);
 							m_axi_arvalid <= 1'b1;
 							state         <= S_REFILL_AR;
 						end
@@ -391,7 +401,7 @@ module kv260_sdram_bridge #(
 				end
 
 				S_WB_PREP: begin
-					m_axi_awaddr  <= BASE_ADDR + ({6'd0, evict_tag, req_idx, 6'd0} & APERTURE_MASK);
+					awaddr_r      <= BASE_ADDR + ({6'd0, evict_tag, req_idx, 6'd0} & APERTURE_MASK);
 					m_axi_awvalid <= 1'b1;
 					state         <= S_WB_AW;
 				end
@@ -436,7 +446,7 @@ module kv260_sdram_bridge #(
 								state     <= S_FLUSH_RD;
 							end
 						end else begin
-							m_axi_araddr  <= BASE_ADDR + ({6'd0, req_tag, req_idx, 6'd0} & APERTURE_MASK);
+							araddr_r      <= BASE_ADDR + ({6'd0, req_tag, req_idx, 6'd0} & APERTURE_MASK);
 							m_axi_arvalid <= 1'b1;
 							state         <= S_REFILL_AR;
 						end

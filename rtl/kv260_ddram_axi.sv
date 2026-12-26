@@ -12,7 +12,9 @@
 module kv260_ddram_axi #(
 	parameter [31:0] BASE_ADDR     = 32'h4000_0000,
 	parameter [31:0] APERTURE_MASK = 32'h03FF_FFFF, // 64 MB reserved PL DDR4 aperture (0x40000000..0x43FFFFFF)
-	parameter [3:0]  AXI_ID        = 4'h0
+	parameter [3:0]  AXI_ID        = 4'h0,
+	parameter [31:0] PL_WIN_BASE   = 32'h4000_0000,
+	parameter [31:0] PL_WIN_MASK   = 32'h1FFF_FFFF  // Hard 512 MB no-map PL DDR4 clamp
 ) (
 	input  wire        DDRAM_CLK,
 	input  wire        rst,
@@ -33,7 +35,7 @@ module kv260_ddram_axi #(
 
 	// 64-bit AXI4 Master interface
 	output wire [3:0]  m_axi_awid,
-	output reg  [31:0] m_axi_awaddr,
+	output wire [31:0] m_axi_awaddr,
 	output reg  [7:0]  m_axi_awlen,
 	output wire [2:0]  m_axi_awsize,
 	output wire [1:0]  m_axi_awburst,
@@ -56,7 +58,7 @@ module kv260_ddram_axi #(
 	output reg         m_axi_bready,
 
 	output wire [3:0]  m_axi_arid,
-	output reg  [31:0] m_axi_araddr,
+	output wire [31:0] m_axi_araddr,
 	output reg  [7:0]  m_axi_arlen,
 	output wire [2:0]  m_axi_arsize,
 	output wire [1:0]  m_axi_arburst,
@@ -85,7 +87,14 @@ module kv260_ddram_axi #(
 	reg [2:0]  state;
 	reg [7:0]  sub_beats_left; // remaining beats in current AXI sub-burst
 	reg [7:0]  rem_beats;      // remaining beats for subsequent 4 KB sub-burst(s)
-	reg [31:0] cur_offset;     // byte offset within APERTURE_MASK for next sub-burst
+	reg [31:0] cur_offset;
+	reg [31:0] awaddr_r;
+	reg [31:0] araddr_r;
+
+	// Hardware PS/PL isolation clamp: forces every AXI4 address strictly inside
+	// [PL_WIN_BASE, PL_WIN_BASE + PL_WIN_MASK] (0x4000_0000..0x5FFF_FFFF).
+	assign m_axi_awaddr = PL_WIN_BASE | (awaddr_r & PL_WIN_MASK);
+	assign m_axi_araddr = PL_WIN_BASE | (araddr_r & PL_WIN_MASK);     // byte offset within APERTURE_MASK for next sub-burst
 
 	assign m_axi_awid    = AXI_ID;
 	assign m_axi_awsize  = 3'b011; // 8 bytes (64-bit)
@@ -135,7 +144,7 @@ module kv260_ddram_axi #(
 			axi_err          <= 1'b0;
 			DDRAM_DOUT       <= 64'd0;
 			DDRAM_DOUT_READY <= 1'b0;
-			m_axi_awaddr     <= 32'd0;
+			awaddr_r         <= 32'd0;
 			m_axi_awlen      <= 8'd0;
 			m_axi_awvalid    <= 1'b0;
 			m_axi_wdata      <= 64'd0;
@@ -143,7 +152,7 @@ module kv260_ddram_axi #(
 			m_axi_wlast      <= 1'b0;
 			m_axi_wvalid     <= 1'b0;
 			m_axi_bready     <= 1'b0;
-			m_axi_araddr     <= 32'd0;
+			araddr_r         <= 32'd0;
 			m_axi_arlen      <= 8'd0;
 			m_axi_arvalid    <= 1'b0;
 			m_axi_rready     <= 1'b0;
@@ -158,7 +167,7 @@ module kv260_ddram_axi #(
 			case (state)
 				ST_IDLE: begin
 					if (DDRAM_WE) begin
-						m_axi_awaddr   <= BASE_ADDR + init_offset;
+						awaddr_r       <= BASE_ADDR + init_offset;
 						m_axi_awlen    <= init_sub_beats - 8'd1;
 						m_axi_awvalid  <= 1'b1;
 						m_axi_wdata    <= DDRAM_DIN;
@@ -170,7 +179,7 @@ module kv260_ddram_axi #(
 						cur_offset     <= (init_offset + {21'd0, init_sub_beats, 3'b000}) & APERTURE_MASK;
 						state          <= ST_WR_DATA;
 					end else if (DDRAM_RD) begin
-						m_axi_araddr   <= BASE_ADDR + init_offset;
+						araddr_r       <= BASE_ADDR + init_offset;
 						m_axi_arlen    <= init_sub_beats - 8'd1;
 						m_axi_arvalid  <= 1'b1;
 						sub_beats_left <= init_sub_beats - 8'd1;
@@ -197,7 +206,7 @@ module kv260_ddram_axi #(
 							m_axi_rready <= 1'b0;
 							if (sub_beats_left != 8'd0) axi_err <= 1'b1;
 							if (rem_beats != 8'd0) begin
-								m_axi_araddr   <= BASE_ADDR + cur_offset;
+								araddr_r       <= BASE_ADDR + cur_offset;
 								m_axi_arlen    <= next_sub_beats - 8'd1;
 								m_axi_arvalid  <= 1'b1;
 								sub_beats_left <= next_sub_beats - 8'd1;
@@ -252,7 +261,7 @@ module kv260_ddram_axi #(
 				ST_WR_NEXT: begin
 					// Seamless continuation across 4 KB boundary
 					if (DDRAM_WE) begin
-						m_axi_awaddr   <= BASE_ADDR + cur_offset;
+						awaddr_r       <= BASE_ADDR + cur_offset;
 						m_axi_awlen    <= next_sub_beats - 8'd1;
 						m_axi_awvalid  <= 1'b1;
 						m_axi_wdata    <= DDRAM_DIN;
